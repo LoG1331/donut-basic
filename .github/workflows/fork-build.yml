@@ -8,12 +8,11 @@ name: Build fork
 #     and a build that silently waits on a missing secret is worse than an
 #     unsigned one;
 #   * no updater artifacts, since this fork never updates from Donut's channel;
-#   * macOS downloads the matching Wayfern DMG, patches automation + static
-#     features, ad-hoc signs it and ships it with an install script; Linux
-#     still patches an engine only when the bundle happens to carry one.
+#   * the engine is not bundled or patched here: install Donut, then patch the
+#     downloaded Wayfern engine manually with the private wayfern-patch toolkit.
 #
 # The artifacts are unsigned. macOS will refuse to launch them until the user
-# clears the quarantine attribute; README-macos.md in the artifact says how.
+# clears the quarantine attribute.
 
 on:
   workflow_dispatch:
@@ -29,10 +28,6 @@ on:
           - macos
           - linux
         default: both
-      patch_engine:
-        description: "Patch/download the Wayfern engine (macOS; Linux bundle if present)"
-        type: boolean
-        default: true
       release_tag:
         description: "Attach artifacts to this release tag (optional; workflow_dispatch only)"
         required: false
@@ -177,110 +172,6 @@ jobs:
           else
             pnpm tauri build ${{ matrix.args }}
           fi
-
-      - name: Build patched Wayfern engine (macOS)
-        if: matrix.platform == 'macos-latest' && (github.event_name != 'workflow_dispatch' || inputs.patch_engine)
-        shell: bash
-        run: |
-          set -euo pipefail
-          MANIFEST="$RUNNER_TEMP/wayfern.json"
-          curl -fsSL https://donutbrowser.com/wayfern.json -o "$MANIFEST"
-          VERSION=$(node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));let s=v.version;if(v.revision>=2)s+='-'+v.revision;console.log(s)" "$MANIFEST")
-          URL=$(node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));console.log(v.downloads['macos-arm64']||'')" "$MANIFEST")
-          test -n "$URL"
-          echo "Wayfern $VERSION -> $URL"
-
-          DMG="$RUNNER_TEMP/wayfern.dmg"
-          curl -fL --retry 3 --retry-delay 5 -o "$DMG" "$URL"
-          MNT="$RUNNER_TEMP/wf-mnt"
-          rm -rf "$MNT"; mkdir -p "$MNT"
-          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
-          SOURCE_APP=$(find "$MNT" -maxdepth 2 -type d -name '*.app' | head -1)
-          test -n "$SOURCE_APP"
-
-          DEST="$RUNNER_TEMP/Wayfern-unlocked.app"
-          rm -rf "$DEST"
-          python3 tools/wayfern_patch/macos/patch_app.py \
-            --source-app "$SOURCE_APP" --destination "$DEST"
-          hdiutil detach "$MNT"
-          rm -f "$DMG"
-
-          FRAMEWORK=$(find "$DEST/Contents/Frameworks" -type f \
-            -path '*Wayfern Framework.framework/Versions/*/Wayfern Framework' | head -1)
-          test -n "$FRAMEWORK"
-          python3 tools/wayfern_patch/macos/static.py \
-            "$FRAMEWORK" "$RUNNER_TEMP/Wayfern-Framework-static"
-          cp "$RUNNER_TEMP/Wayfern-Framework-static" "$FRAMEWORK"
-          chmod 755 "$FRAMEWORK"
-
-          ENT="$DEST.entitlements.plist"
-          test -f "$ENT"
-          find "$DEST" -name '._*' -type f -delete
-          codesign --force --deep --sign - --options runtime \
-            --entitlements "$ENT" "$DEST"
-          codesign --verify --deep --strict "$DEST"
-
-          SCRIPT="$RUNNER_TEMP/install-wayfern-macos.sh"
-          cat > "$SCRIPT" <<EOF
-          #!/bin/bash
-          set -euo pipefail
-          HERE="\$(cd "\$(dirname "\$0")" && pwd)"
-          DEST="\$HOME/Library/Application Support/DonutBrowser/binaries/wayfern/${VERSION}"
-          ENT="\$HERE/Wayfern-unlocked.app.entitlements.plist"
-          mkdir -p "\$DEST"
-          rm -rf "\$DEST/Wayfern.app"
-          cp -R "\$HERE/Wayfern-unlocked.app" "\$DEST/Wayfern.app"
-          find "\$DEST/Wayfern.app" -name '._*' -type f -delete
-          if [ -f "\$ENT" ]; then
-            codesign --force --deep --sign - --options runtime \
-              --entitlements "\$ENT" "\$DEST/Wayfern.app"
-            codesign --verify --deep --strict "\$DEST/Wayfern.app"
-          else
-            echo "WARN: entitlements plist missing; the CI signature is kept"
-          fi
-          xattr -dr com.apple.quarantine "\$DEST/Wayfern.app" || true
-          echo "Installed patched Wayfern ${VERSION} at \$DEST"
-          EOF
-          chmod +x "$SCRIPT"
-
-          PKG="$RUNNER_TEMP/Wayfern-unlocked-macos"
-          rm -rf "$PKG"; mkdir -p "$PKG"
-          ditto "$DEST" "$PKG/Wayfern-unlocked.app"
-          cp "$SCRIPT" "$PKG/"
-          cp "$ENT" "$PKG/Wayfern-unlocked.app.entitlements.plist"
-          mkdir -p "$GITHUB_WORKSPACE/out"
-          ENGINE_ZIP="$GITHUB_WORKSPACE/out/Wayfern_unlocked_${VERSION}_macos-arm64.zip"
-          ditto -c -k --keepParent "$PKG" "$ENGINE_ZIP"
-          # GitHub release assets are capped at 2 GB each; the engine zip is
-          # larger, so ship it as numbered parts (<2 GB) and join them first.
-          split -b 1992294400 "$ENGINE_ZIP" "$ENGINE_ZIP.part-"
-          rm -f "$ENGINE_ZIP"
-          cat > "$GITHUB_WORKSPACE/out/README-macos.txt" <<'EOF'
-          macOS build:
-          1. Unzip Donut_<version>_aarch64-apple-darwin.app.zip.
-          2. Join the engine parts and unzip:
-               cat Wayfern_unlocked_*.zip.part-* > Wayfern_unlocked.zip
-               unzip Wayfern_unlocked.zip
-          3. Install the engine:
-               cd Wayfern-unlocked-macos && ./install-wayfern-macos.sh
-             The script copies the engine, re-signs it ad-hoc with the bundled
-             entitlements, verifies the signature, and clears quarantine.
-          4. Clear quarantine on Donut.app:
-               xattr -dr com.apple.quarantine /Applications/Donut.app
-          The engine is installed under
-            ~/Library/Application Support/DonutBrowser/binaries/wayfern/<version>/
-          Runtime is ad-hoc signed and not notarised.
-          EOF
-          rm -rf "$DEST" "$PKG" "$RUNNER_TEMP/Wayfern-Framework-static"
-          ls -lh "$GITHUB_WORKSPACE/out"
-
-      - name: Patch the bundled Wayfern engine (Linux bundle)
-        if: matrix.platform == 'ubuntu-22.04' && inputs.patch_engine
-        shell: bash
-        continue-on-error: true
-        run: |
-          python3 tools/engine_patch.py --scan "${{ matrix.target }}" || \
-            echo "::warning::engine patch skipped (no engine bundled in this artifact)"
 
       - name: Collect artifacts
         shell: bash
