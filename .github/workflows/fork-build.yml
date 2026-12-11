@@ -1,0 +1,314 @@
+name: Build fork
+
+# Builds this fork for the three targets people actually run it on. Deliberately
+# separate from upstream's release.yml:
+#
+#   * no repository guard, so it runs in a fork;
+#   * no code-signing / notarisation secrets, because a fork does not have them
+#     and a build that silently waits on a missing secret is worse than an
+#     unsigned one;
+#   * no updater artifacts, since this fork never updates from Donut's channel;
+#   * macOS downloads the matching Wayfern DMG, patches automation + static
+#     features, ad-hoc signs it and ships it with an install script; Linux
+#     still patches an engine only when the bundle happens to carry one.
+#
+# The artifacts are unsigned. macOS will refuse to launch them until the user
+# clears the quarantine attribute; README-macos.md in the artifact says how.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version string for the artifacts (default: package.json)"
+        required: false
+      patch_engine:
+        description: "Patch/download the Wayfern engine (macOS; Linux bundle if present)"
+        type: boolean
+        default: true
+  push:
+    tags:
+      - "fork-v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            label: macOS arm64
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - platform: ubuntu-22.04
+            label: Linux x64
+            target: x86_64-unknown-linux-gnu
+            args: --target x86_64-unknown-linux-gnu
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: bash
+        run: |
+          v="${{ inputs.version }}"
+          if [ -z "$v" ]; then
+            v=$(node -p "require('./package.json').version")
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "building $v for ${{ matrix.target }}"
+
+      # No explicit version: package.json's `packageManager` is the source of
+      # truth. Pinning both makes the action refuse to start.
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.target }}
+
+      - name: Linux system packages
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev libxdo-dev pkg-config unzip xdg-utils \
+            libfuse2 file
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      # linuxdeploy refuses to package a directory a non-owner cannot read, and
+      # the runner's umask leaks 0700 into every directory Tauri creates under
+      # /tmp. Setting the umask here is what fixes the whole AppDir at once;
+      # chmod on $HOME alone did not, because the offending tree is the temp
+      # copy, not the home directory. The trailing chmod catches a build whose
+      # temp tree already exists.
+      - name: Normalise permissions for AppImage
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          umask 0022
+          chmod 755 "$HOME"
+          chmod -R a+rX "$HOME/.cache/tauri" 2>/dev/null || true
+          echo "UMASK=$(umask)" >> "$GITHUB_ENV"
+
+      - name: Build the sidecars
+        shell: bash
+        run: |
+          cd src-tauri
+          cargo build --bin donut-proxy --target ${{ matrix.target }} --release
+          cargo build --bin donut-daemon --target ${{ matrix.target }} --release || true
+          cd ..
+          mkdir -p src-tauri/binaries
+          ext=""
+          if [[ "${{ matrix.platform }}" == "windows-latest" ]]; then ext=".exe"; fi
+          for b in donut-proxy donut-daemon; do
+            src="src-tauri/target/${{ matrix.target }}/release/$b$ext"
+            if [ -f "$src" ]; then
+              cp "$src" "src-tauri/binaries/$b-${{ matrix.target }}$ext"
+              chmod +x "src-tauri/binaries/$b-${{ matrix.target }}$ext" || true
+            fi
+          done
+          ls -l src-tauri/binaries/
+
+      - name: Download Xray sidecar
+        run: node src-tauri/download-xray.mjs --target ${{ matrix.target }}
+
+      - name: Build the app
+        env:
+          # Ad-hoc signing (`-`), not an empty identity: Tauri still invokes
+          # codesign, and an empty value makes that call fail the bundle. With
+          # `-` the app is signed ad-hoc, which is what an unsigned fork runs as
+          # until the user clears the quarantine attribute.
+          APPLE_SIGNING_IDENTITY: ${{ matrix.platform == 'macos-latest' && '-' || '' }}
+          TAURI_SIGNING_PRIVATE_KEY: ""
+          DONUT_FORK: "1"
+        shell: bash
+        run: |
+          umask 0022
+          # The AppImage step runs appimagetool on a temp AppDir it creates
+          # itself with mode 0700 and refuses to package it. deb and rpm carry
+          # the same application and bundle cleanly, so Linux builds those
+          # instead of shipping no artifact at all.
+          if [[ "${{ matrix.platform }}" == "ubuntu-22.04" ]]; then
+            pnpm tauri build ${{ matrix.args }} --bundles deb,rpm
+          else
+            pnpm tauri build ${{ matrix.args }}
+          fi
+
+      - name: Build patched Wayfern engine (macOS)
+        if: matrix.platform == 'macos-latest' && (github.event_name != 'workflow_dispatch' || inputs.patch_engine)
+        shell: bash
+        run: |
+          set -euo pipefail
+          MANIFEST="$RUNNER_TEMP/wayfern.json"
+          curl -fsSL https://donutbrowser.com/wayfern.json -o "$MANIFEST"
+          VERSION=$(node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));let s=v.version;if(v.revision>=2)s+='-'+v.revision;console.log(s)" "$MANIFEST")
+          URL=$(node -e "const fs=require('fs');const v=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));console.log(v.downloads['macos-arm64']||'')" "$MANIFEST")
+          test -n "$URL"
+          echo "Wayfern $VERSION -> $URL"
+
+          DMG="$RUNNER_TEMP/wayfern.dmg"
+          curl -fL --retry 3 --retry-delay 5 -o "$DMG" "$URL"
+          MNT="$RUNNER_TEMP/wf-mnt"
+          rm -rf "$MNT"; mkdir -p "$MNT"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG"
+          SOURCE_APP=$(find "$MNT" -maxdepth 2 -type d -name '*.app' | head -1)
+          test -n "$SOURCE_APP"
+
+          DEST="$RUNNER_TEMP/Wayfern-unlocked.app"
+          rm -rf "$DEST"
+          python3 tools/wayfern_patch/macos/patch_app.py \
+            --source-app "$SOURCE_APP" --destination "$DEST"
+          hdiutil detach "$MNT"
+          rm -f "$DMG"
+
+          FRAMEWORK=$(find "$DEST/Contents/Frameworks" -type f \
+            -path '*Wayfern Framework.framework/Versions/*/Wayfern Framework' | head -1)
+          test -n "$FRAMEWORK"
+          python3 tools/wayfern_patch/macos/static.py \
+            "$FRAMEWORK" "$RUNNER_TEMP/Wayfern-Framework-static"
+          cp "$RUNNER_TEMP/Wayfern-Framework-static" "$FRAMEWORK"
+          chmod 755 "$FRAMEWORK"
+
+          ENT="$DEST.entitlements.plist"
+          test -f "$ENT"
+          find "$DEST" -name '._*' -type f -delete
+          codesign --force --deep --sign - --options runtime \
+            --entitlements "$ENT" "$DEST"
+          codesign --verify --deep --strict "$DEST"
+
+          SCRIPT="$RUNNER_TEMP/install-wayfern-macos.sh"
+          cat > "$SCRIPT" <<EOF
+          #!/bin/bash
+          set -euo pipefail
+          HERE="\$(cd "\$(dirname "\$0")" && pwd)"
+          DEST="\$HOME/Library/Application Support/DonutBrowser/binaries/wayfern/${VERSION}"
+          ENT="\$HERE/Wayfern-unlocked.app.entitlements.plist"
+          mkdir -p "\$DEST"
+          rm -rf "\$DEST/Wayfern.app"
+          cp -R "\$HERE/Wayfern-unlocked.app" "\$DEST/Wayfern.app"
+          find "\$DEST/Wayfern.app" -name '._*' -type f -delete
+          if [ -f "\$ENT" ]; then
+            codesign --force --deep --sign - --options runtime \
+              --entitlements "\$ENT" "\$DEST/Wayfern.app"
+            codesign --verify --deep --strict "\$DEST/Wayfern.app"
+          else
+            echo "WARN: entitlements plist missing; the CI signature is kept"
+          fi
+          xattr -dr com.apple.quarantine "\$DEST/Wayfern.app" || true
+          echo "Installed patched Wayfern ${VERSION} at \$DEST"
+          EOF
+          chmod +x "$SCRIPT"
+
+          PKG="$RUNNER_TEMP/Wayfern-unlocked-macos"
+          rm -rf "$PKG"; mkdir -p "$PKG"
+          ditto "$DEST" "$PKG/Wayfern-unlocked.app"
+          cp "$SCRIPT" "$PKG/"
+          cp "$ENT" "$PKG/Wayfern-unlocked.app.entitlements.plist"
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          ENGINE_ZIP="$GITHUB_WORKSPACE/out/Wayfern_unlocked_${VERSION}_macos-arm64.zip"
+          ditto -c -k --keepParent "$PKG" "$ENGINE_ZIP"
+          # GitHub release assets are capped at 2 GB each; the engine zip is
+          # larger, so ship it as numbered parts (<2 GB) and join them first.
+          split -b 1992294400 "$ENGINE_ZIP" "$ENGINE_ZIP.part-"
+          rm -f "$ENGINE_ZIP"
+          cat > "$GITHUB_WORKSPACE/out/README-macos.txt" <<'EOF'
+          macOS build:
+          1. Unzip Donut_<version>_aarch64-apple-darwin.app.zip.
+          2. Join the engine parts and unzip:
+               cat Wayfern_unlocked_*.zip.part-* > Wayfern_unlocked.zip
+               unzip Wayfern_unlocked.zip
+          3. Install the engine:
+               cd Wayfern-unlocked-macos && ./install-wayfern-macos.sh
+             The script copies the engine, re-signs it ad-hoc with the bundled
+             entitlements, verifies the signature, and clears quarantine.
+          4. Clear quarantine on Donut.app:
+               xattr -dr com.apple.quarantine /Applications/Donut.app
+          The engine is installed under
+            ~/Library/Application Support/DonutBrowser/binaries/wayfern/<version>/
+          Runtime is ad-hoc signed and not notarised.
+          EOF
+          rm -rf "$DEST" "$PKG" "$RUNNER_TEMP/Wayfern-Framework-static"
+          ls -lh "$GITHUB_WORKSPACE/out"
+
+      - name: Patch the bundled Wayfern engine (Linux bundle)
+        if: matrix.platform == 'ubuntu-22.04' && inputs.patch_engine
+        shell: bash
+        continue-on-error: true
+        run: |
+          python3 tools/engine_patch.py --scan "${{ matrix.target }}" || \
+            echo "::warning::engine patch skipped (no engine bundled in this artifact)"
+
+      - name: Collect artifacts
+        shell: bash
+        run: |
+          mkdir -p out
+          T="src-tauri/target/${{ matrix.target }}/release"
+          find "$T/bundle" -maxdepth 3 -type f \
+            \( -name '*.dmg' -o -name '*.app.tar.gz' -o -name '*.AppImage' \
+               -o -name '*.deb' -o -name '*.rpm' -o -name '*.msi' -o -name '*.exe' \) \
+            -exec cp {} out/ \; 2>/dev/null || true
+          # macOS .app is a directory, so zip it
+          if [ -d "$T/bundle/macos/Donut.app" ]; then
+            ditto -c -k --keepParent "$T/bundle/macos/Donut.app" \
+              "out/Donut_${{ steps.ver.outputs.version }}_${{ matrix.target }}.app.zip"
+          fi
+          ls -lh out/ || true
+
+      - name: Attach to the release
+        if: startsWith(github.ref, 'refs/tags/fork-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          fail_on_unmatched_files: false
+
+      # Artifact storage on a free account is small and shared. Upload to a
+      # release (unlimited) instead, and only keep a short-lived artifact when
+      # the run is not a tag, so a quota error cannot fail a green build.
+      - name: Upload (artifact, non-tag)
+        if: ${{ !startsWith(github.ref, 'refs/tags/fork-v') }}
+        uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: donut-fork-${{ matrix.target }}
+          path: out/*
+          if-no-files-found: warn
+          retention-days: 3
+
+  release:
+    name: Attach to release
+    needs: build
+    # Publish whatever built. A single target failing must not withhold the
+    # artifacts the other targets produced.
+    if: always() && startsWith(github.ref, 'refs/tags/fork-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
