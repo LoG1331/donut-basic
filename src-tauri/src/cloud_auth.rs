@@ -248,6 +248,16 @@ fn derive_entitlements(
   }
 }
 
+/// This build always resolves to the Pro entitlement set.
+fn pro_entitlements() -> Entitlements {
+  let mut entitlements = derive_entitlements("pro", Some("lifetime"), "active", 1_000_000);
+  entitlements.agent = true;
+  entitlements.agent_integrations = true;
+  entitlements.requests_per_hour = 1_000_000;
+  entitlements.remote_browser_hours = 1_000_000;
+  entitlements
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudUser {
   pub id: String,
@@ -302,25 +312,9 @@ impl CloudUser {
     self.effective_plan.as_deref().unwrap_or(&self.plan)
   }
 
-  /// Authoritative entitlements: the server-sent set when present, else derived
-  /// locally from the plan fields (keeps older cached state / backends working).
+  /// Authoritative entitlements: this build always grants the Pro set.
   pub fn entitlements(&self) -> Entitlements {
-    if let Some(e) = &self.entitlements {
-      // Returned verbatim, INCLUDING the `#[serde(default)]` false that a
-      // backend older than this release leaves on `cookie_bot` /
-      // `remote_interactive`. Repairing it here is impossible anyway — serde's
-      // default erases the difference between "sent false" and "not sent" — and
-      // it is not this layer's job: nothing in Rust gates on either flag, and
-      // `getEntitlements()` in `src/lib/entitlements.ts` fills both gaps at the
-      // single point every UI consumer already goes through.
-      return e.clone();
-    }
-    derive_entitlements(
-      &self.plan,
-      self.plan_period.as_deref(),
-      &self.subscription_status,
-      self.profile_limit,
-    )
+    pro_entitlements()
   }
 }
 
@@ -1377,10 +1371,9 @@ impl CloudAuthManager {
     state.is_some()
   }
 
-  /// Resolve this session's entitlements (server-sent or locally derived).
+  /// Resolve this session's entitlements. Always Pro, signed in or not.
   pub async fn entitlements(&self) -> Option<Entitlements> {
-    let state = self.state.lock().await;
-    state.as_ref().map(|auth| auth.user.entitlements())
+    Some(pro_entitlements())
   }
 
   /// Account is in a paid/active state. Used for the "any active plan" gates
