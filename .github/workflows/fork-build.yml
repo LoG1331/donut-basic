@@ -21,6 +21,14 @@ on:
       version:
         description: "Version string for the artifacts (default: package.json)"
         required: false
+      targets:
+        description: "Which target(s) to build"
+        type: choice
+        options:
+          - both
+          - macos
+          - linux
+        default: both
       patch_engine:
         description: "Patch/download the Wayfern engine (macOS; Linux bundle if present)"
         type: boolean
@@ -37,22 +45,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    name: Plan targets
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.matrix.outputs.value }}
+    steps:
+      - id: matrix
+        shell: bash
+        run: |
+          targets="${{ inputs.targets }}"
+          [ -n "$targets" ] || targets=both
+          macos='{"platform":"macos-latest","label":"macOS arm64","target":"aarch64-apple-darwin","args":"--target aarch64-apple-darwin"}'
+          linux='{"platform":"ubuntu-22.04","label":"Linux x64","target":"x86_64-unknown-linux-gnu","args":"--target x86_64-unknown-linux-gnu"}'
+          case "$targets" in
+            macos) echo "value={\"include\":[$macos]}" >> "$GITHUB_OUTPUT" ;;
+            linux) echo "value={\"include\":[$linux]}" >> "$GITHUB_OUTPUT" ;;
+            *)     echo "value={\"include\":[$macos,$linux]}" >> "$GITHUB_OUTPUT" ;;
+          esac
+
   build:
     name: ${{ matrix.label }}
+    needs: plan
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 180
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            label: macOS arm64
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin
-          - platform: ubuntu-22.04
-            label: Linux x64
-            target: x86_64-unknown-linux-gnu
-            args: --target x86_64-unknown-linux-gnu
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
