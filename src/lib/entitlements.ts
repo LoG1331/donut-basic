@@ -12,6 +12,7 @@ const PRO: Entitlements = {
   remoteControl: true,
   scheduledAutomation: true,
   agent: true,
+  agentIntegrations: true,
   profileLimit: 1_000_000,
   requestsPerHour: 1_000_000,
   remoteBrowserHours: 1_000_000,
@@ -54,7 +55,6 @@ export function canUseScheduledAutomation(
  * signed out is never.
  */
 export function hasAgentAccess(user: CloudUser | null | undefined): boolean {
-  if (!user) return false;
   return getEntitlements(user).agent;
 }
 
@@ -62,7 +62,6 @@ export function hasAgentAccess(user: CloudUser | null | undefined): boolean {
 export function hasAgentIntegrations(
   user: CloudUser | null | undefined,
 ): boolean {
-  if (!user) return false;
   const entitlements = getEntitlements(user);
   return entitlements.agent && entitlements.agentIntegrations === true;
 }
