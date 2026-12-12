@@ -2264,55 +2264,17 @@ rm "{}"
 
 #[tauri::command]
 pub async fn check_for_app_updates() -> Result<Option<AppUpdateInfo>, String> {
-  #[cfg(feature = "e2e")]
-  if crate::e2e_automation_enabled()
-    && std::env::var_os("DONUT_E2E_DISABLE_STARTUP_NETWORK").is_some()
-  {
-    log::debug!("App update check skipped reason=e2e");
-    return Ok(None);
-  }
-
-  let updater = AppAutoUpdater::instance();
-  updater
-    .check_for_updates()
-    .await
-    .map(with_install_policy)
-    .map_err(|e| format!("Failed to check for app updates: {e}"))
-}
-
-/// Every install hears about a new version, also a portable one and one with
-/// automatic updates off; only how it installs differs.
-fn with_install_policy(update: Option<AppUpdateInfo>) -> Option<AppUpdateInfo> {
-  // The disable_auto_updates setting controls app self-updates only.
-  let auto_updates_disabled = crate::settings_manager::SettingsManager::instance()
-    .load_settings()
-    .map(|s| s.disable_auto_updates)
-    .unwrap_or(false);
-  // Releases ship a portable ZIP for Windows only. Anywhere else a `.portable`
-  // copy would lose its marker to the installer.
-  let replaced_by_hand = crate::app_dirs::is_portable() && !cfg!(target_os = "windows");
-  update.map(|info| info.with_install_policy(replaced_by_hand, auto_updates_disabled))
+  // This fork never self-updates: Donut's channel would replace it with an
+  // upstream build that has none of the fork's patches.
+  Ok(None)
 }
 
 #[tauri::command]
 pub async fn download_and_prepare_app_update(
-  app_handle: tauri::AppHandle,
-  update_info: AppUpdateInfo,
+  _app_handle: tauri::AppHandle,
+  _update_info: AppUpdateInfo,
 ) -> Result<(), String> {
-  let updater = AppAutoUpdater::instance();
-  updater
-    .download_and_prepare_update(&app_handle, &update_info)
-    .await
-    .map_err(|e| {
-      let msg = e.to_string();
-      // Structured error codes (`{"code": ...}`) must reach the frontend
-      // unwrapped so translateBackendError can resolve them.
-      if msg.starts_with('{') {
-        msg
-      } else {
-        format!("Failed to download and prepare app update: {msg}")
-      }
-    })
+  Err("App updates are disabled in this fork".to_string())
 }
 
 #[tauri::command]
@@ -2326,20 +2288,7 @@ pub async fn restart_application() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn check_for_app_updates_manual() -> Result<Option<AppUpdateInfo>, String> {
-  #[cfg(feature = "e2e")]
-  if crate::e2e_automation_enabled()
-    && std::env::var_os("DONUT_E2E_DISABLE_STARTUP_NETWORK").is_some()
-  {
-    log::debug!("App update check skipped reason=e2e manual=true");
-    return Ok(None);
-  }
-
-  let updater = AppAutoUpdater::instance();
-  updater
-    .check(true)
-    .await
-    .map(with_install_policy)
-    .map_err(|e| format!("Failed to check for app updates: {e}"))
+  Ok(None)
 }
 
 // Global singleton instance

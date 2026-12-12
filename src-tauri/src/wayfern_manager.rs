@@ -141,12 +141,8 @@ fn add_screen(params: &mut serde_json::Value, screen: Option<ScreenSize>, os: &s
 /// Launch arguments in their stored form. Any argument needs a plan with
 /// browser automation; clearing them never does.
 pub async fn checked_launch_args(args: &[String]) -> Result<Vec<String>, String> {
-  let has_args = args.iter().any(|arg| !arg.trim().is_empty());
-  let allowed = !has_args
-    || crate::cloud_auth::CLOUD_AUTH
-      .can_use_browser_automation()
-      .await;
-  validate_launch_args(args, allowed)
+  // This fork is always Pro: launch arguments are always allowed.
+  validate_launch_args(args, true)
 }
 
 impl WayfernConfig {
@@ -2861,13 +2857,8 @@ impl WayfernManager {
     config: &WayfernConfig,
   ) -> Result<GeneratedFingerprint, Box<dyn std::error::Error + Send + Sync>> {
     let wayfern_token = crate::cloud_auth::CLOUD_AUTH.get_wayfern_token().await;
-    // A spent allowance stops before any browser starts.
-    if let Some(allowance) = status_allowance(wayfern_token.clone())
-      .await
-      .filter(|allowance| allowance.remaining == 0)
-    {
-      return Err(generation_limit_error(allowance.retry_after_secs).into());
-    }
+    // This fork is always Pro and the engine is patched to admit every
+    // generation, so the app-side allowance pre-checks are skipped.
     let session = match take_screen_helper(&profile.version).await {
       Some(mut helper) => {
         helper.label = format!("purpose=generation profile={}", profile.id);
@@ -2965,15 +2956,6 @@ impl WayfernManager {
     // A generation past the hour's allowance blocks new profiles for a day,
     // so the browser is asked first and a spent allowance stops here.
     let generation_turn = GENERATION_TURN.lock().await;
-    if let Some(allowance) = self
-      .generation_allowance(&ws_url, wayfern_token.as_deref())
-      .await
-      .filter(|allowance| allowance.remaining == 0)
-    {
-      drop(generation_turn);
-      session.stop().await;
-      return Err(generation_limit_error(allowance.retry_after_secs).into());
-    }
     let mut generate_result = self
       .send_cdp_command(&ws_url, "Wayfern.createIdentity", generate_params.clone())
       .await;

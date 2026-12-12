@@ -1494,13 +1494,9 @@ impl CloudAuthManager {
     (limit > 0).then_some((state.user.id, limit as u64))
   }
 
-  pub async fn is_fingerprint_os_allowed(&self, fingerprint_os: Option<&str>) -> bool {
-    let host_os = crate::profile::types::get_host_os();
-    match fingerprint_os {
-      None => true,
-      Some(os) if os == host_os => true,
-      Some(_) => self.can_use_cross_os_fingerprints().await,
-    }
+  pub async fn is_fingerprint_os_allowed(&self, _fingerprint_os: Option<&str>) -> bool {
+    // This fork is always Pro: every OS fingerprint is allowed.
+    true
   }
 
   pub async fn is_on_team_plan(&self) -> bool {
